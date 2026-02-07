@@ -1,0 +1,522 @@
+// Prisma schema for Curacel People HR System
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================
+// AUTH & USER MANAGEMENT
+// ============================================
+
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String? @db.Text
+  access_token      String? @db.Text
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String? @db.Text
+  session_state     String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  expires      DateTime
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model VerificationToken {
+  identifier String
+  token      String   @unique
+  expires    DateTime
+
+  @@unique([identifier, token])
+}
+
+enum UserRole {
+  SUPER_ADMIN
+  HR_ADMIN
+  IT_ADMIN
+  MANAGER
+  EMPLOYEE
+}
+
+model User {
+  id            String    @id @default(cuid())
+  name          String?
+  email         String?   @unique
+  emailVerified DateTime?
+  image         String?
+  role          UserRole  @default(EMPLOYEE)
+  employeeId    String?   @unique // Links to Employee record
+  
+  accounts      Account[]
+  sessions      Session[]
+  employee      Employee? @relation(fields: [employeeId], references: [id])
+  auditLogs     AuditLog[] @relation("AuditActor")
+  
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+}
+
+// ============================================
+// EMPLOYEE (Core HR Data)
+// ============================================
+
+enum EmployeeStatus {
+  CANDIDATE
+  OFFER_SENT
+  OFFER_SIGNED
+  HIRED_PENDING_START
+  ACTIVE
+  OFFBOARDING
+  EXITED
+}
+
+enum EmploymentType {
+  FULL_TIME
+  PART_TIME
+  CONTRACTOR
+  INTERN
+}
+
+enum ContractType {
+  PERMANENT
+  FIXED_TERM
+  CONTRACTOR
+}
+
+model Employee {
+  id              String          @id @default(cuid())
+  fullName        String
+  personalEmail   String          @unique
+  workEmail       String?         @unique
+  status          EmployeeStatus  @default(CANDIDATE)
+  
+  // Job Info
+  jobTitle        String?
+  department      String?
+  managerId       String?
+  manager         Employee?       @relation("ManagerReports", fields: [managerId], references: [id])
+  directReports   Employee[]      @relation("ManagerReports")
+  location        String?
+  employmentType  EmploymentType  @default(FULL_TIME)
+  startDate       DateTime?
+  endDate         DateTime?
+  
+  // HR / Compensation (PII - restricted access)
+  salaryAmount    Decimal?        @db.Decimal(12, 2)
+  salaryCurrency  String?         @default("USD")
+  contractType    ContractType?
+  
+  // Personal Info (PII)
+  phone           String?
+  addressStreet   String?
+  addressCity     String?
+  addressState    String?
+  addressPostal   String?
+  addressCountry  String?
+  
+  // Emergency Contact
+  emergencyName     String?
+  emergencyRelation String?
+  emergencyPhone    String?
+  
+  // Flexible fields
+  meta            Json?
+  
+  // Relations
+  user            User?
+  offers          Offer[]
+  onboardingWorkflows OnboardingWorkflow[]
+  offboardingWorkflows OffboardingWorkflow[]
+  appAccounts     AppAccount[]
+  
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+}
+
+// ============================================
+// OFFERS & CONTRACTS
+// ============================================
+
+enum OfferStatus {
+  DRAFT
+  SENT
+  VIEWED
+  SIGNED
+  DECLINED
+  EXPIRED
+  CANCELLED
+}
+
+model OfferTemplate {
+  id          String   @id @default(cuid())
+  name        String
+  description String?
+  body        String   @db.Text // HTML/Markdown content with variables
+  isActive    Boolean  @default(true)
+  
+  // Standard attachments
+  includeNDA          Boolean @default(true)
+  includePIIClause    Boolean @default(true)
+  customAttachments   Json?   // Array of attachment configs
+  
+  offers      Offer[]
+  
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}
+
+model Offer {
+  id              String       @id @default(cuid())
+  templateId      String
+  template        OfferTemplate @relation(fields: [templateId], references: [id])
+  employeeId      String
+  employee        Employee     @relation(fields: [employeeId], references: [id])
+  
+  // Candidate info at time of offer
+  candidateName   String
+  candidateEmail  String
+  role            String
+  department      String?
+  salaryAmount    Decimal      @db.Decimal(12, 2)
+  salaryCurrency  String       @default("USD")
+  startDate       DateTime
+  location        String?
+  managerName     String?
+  
+  // Rendered content
+  renderedBody    String       @db.Text
+  
+  // E-signature tracking
+  status          OfferStatus  @default(DRAFT)
+  externalEnvelopeId String?   // DocuSign envelope ID
+  sentAt          DateTime?
+  viewedAt        DateTime?
+  signedAt        DateTime?
+  declinedAt      DateTime?
+  expiresAt       DateTime?
+  
+  // Signed documents
+  signedDocumentUrl String?
+  signedDocumentKey String?    // S3/storage key
+  
+  // Status timeline
+  statusHistory   Json?        // Array of { status, timestamp, note }
+  
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+}
+
+// ============================================
+// ONBOARDING
+// ============================================
+
+enum WorkflowStatus {
+  PENDING
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+  FAILED
+}
+
+enum TaskStatus {
+  PENDING
+  IN_PROGRESS
+  SUCCESS
+  FAILED
+  SKIPPED
+}
+
+enum TaskType {
+  AUTOMATED
+  MANUAL
+}
+
+model OnboardingWorkflow {
+  id          String         @id @default(cuid())
+  employeeId  String
+  employee    Employee       @relation(fields: [employeeId], references: [id])
+  status      WorkflowStatus @default(PENDING)
+  startedAt   DateTime?
+  completedAt DateTime?
+  
+  tasks       OnboardingTask[]
+  
+  createdAt   DateTime       @default(now())
+  updatedAt   DateTime       @updatedAt
+}
+
+model OnboardingTask {
+  id              String              @id @default(cuid())
+  workflowId      String
+  workflow        OnboardingWorkflow  @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+  
+  name            String
+  description     String?
+  type            TaskType
+  category        String              // e.g., "accounts", "hardware", "access"
+  appType         String?             // For automated tasks: google_workspace, slack, etc.
+  
+  status          TaskStatus          @default(PENDING)
+  errorMessage    String?
+  completedAt     DateTime?
+  completedBy     String?             // User ID who completed manual task
+  
+  // Task ordering
+  sortOrder       Int                 @default(0)
+  
+  // Metadata for automated tasks
+  config          Json?
+  result          Json?
+  
+  createdAt       DateTime            @default(now())
+  updatedAt       DateTime            @updatedAt
+}
+
+// ============================================
+// OFFBOARDING
+// ============================================
+
+model OffboardingWorkflow {
+  id              String          @id @default(cuid())
+  employeeId      String
+  employee        Employee        @relation(fields: [employeeId], references: [id])
+  status          WorkflowStatus  @default(PENDING)
+  scheduledDate   DateTime?       // For scheduled offboarding
+  isImmediate     Boolean         @default(false)
+  startedAt       DateTime?
+  completedAt     DateTime?
+  
+  tasks           OffboardingTask[]
+  
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+}
+
+model OffboardingTask {
+  id              String               @id @default(cuid())
+  workflowId      String
+  workflow        OffboardingWorkflow  @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+  
+  name            String
+  description     String?
+  type            TaskType
+  category        String
+  appType         String?
+  
+  status          TaskStatus          @default(PENDING)
+  errorMessage    String?
+  completedAt     DateTime?
+  completedBy     String?
+  
+  sortOrder       Int                 @default(0)
+  config          Json?
+  result          Json?
+  
+  createdAt       DateTime            @default(now())
+  updatedAt       DateTime            @updatedAt
+}
+
+// ============================================
+// INTEGRATIONS / APP PROVISIONING
+// ============================================
+
+enum AppType {
+  GOOGLE_WORKSPACE
+  SLACK
+  STANDUP_APP
+  CUSTOM
+}
+
+enum AppAccountStatus {
+  PENDING
+  PROVISIONING
+  ACTIVE
+  SUSPENDED
+  DISABLED
+  FAILED
+}
+
+model App {
+  id          String    @id @default(cuid())
+  type        AppType   @unique
+  name        String
+  description String?
+  isEnabled   Boolean   @default(false)
+  iconUrl     String?
+  
+  connections AppConnection[]
+  rules       AppProvisioningRule[]
+  accounts    AppAccount[]
+  
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+}
+
+model AppConnection {
+  id          String    @id @default(cuid())
+  appId       String
+  app         App       @relation(fields: [appId], references: [id])
+  
+  // Connection config (encrypted values should be in env vars, store references here)
+  config      Json      // { domain, orgUnit, defaultOrgUnit, etc. }
+  isActive    Boolean   @default(true)
+  
+  lastSyncAt  DateTime?
+  
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  
+  @@unique([appId])
+}
+
+model AppProvisioningRule {
+  id          String    @id @default(cuid())
+  appId       String
+  app         App       @relation(fields: [appId], references: [id])
+  
+  name        String
+  description String?
+  priority    Int       @default(0)
+  isActive    Boolean   @default(true)
+  
+  // Condition to match (evaluated against employee data)
+  // e.g., { "department": "Engineering", "location": "Remote" }
+  condition   Json
+  
+  // What to provision for matching employees
+  // e.g., { "groups": ["eng-all", "remote-team"], "channels": ["#engineering"] }
+  provisionData Json
+  
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+}
+
+model AppAccount {
+  id              String           @id @default(cuid())
+  appId           String
+  app             App              @relation(fields: [appId], references: [id])
+  employeeId      String
+  employee        Employee         @relation(fields: [employeeId], references: [id])
+  
+  externalUserId  String?          // ID in the external system
+  externalEmail   String?          // Email in the external system
+  status          AppAccountStatus @default(PENDING)
+  
+  // Provisioned resources
+  provisionedGroups   Json?        // Array of group IDs/names
+  provisionedChannels Json?        // Array of channel IDs/names
+  
+  lastSyncAt      DateTime?
+  errorMessage    String?
+  
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+  
+  @@unique([appId, employeeId])
+}
+
+// ============================================
+// AUDIT LOG
+// ============================================
+
+enum AuditAction {
+  // Offers
+  OFFER_CREATED
+  OFFER_SENT
+  OFFER_VIEWED
+  OFFER_SIGNED
+  OFFER_SIGNED_WEBHOOK
+  OFFER_DECLINED
+  OFFER_EXPIRED
+  OFFER_CANCELLED
+  
+  // Employees
+  EMPLOYEE_CREATED
+  EMPLOYEE_UPDATED
+  EMPLOYEE_STATUS_CHANGED
+  
+  // Onboarding
+  ONBOARDING_STARTED
+  ONBOARDING_TASK_COMPLETED
+  ONBOARDING_COMPLETED
+  
+  // Offboarding
+  OFFBOARDING_STARTED
+  OFFBOARDING_TASK_COMPLETED
+  OFFBOARDING_COMPLETED
+  
+  // App Provisioning
+  APP_ACCOUNT_CREATED
+  APP_ACCOUNT_UPDATED
+  APP_ACCOUNT_DISABLED
+  GOOGLE_USER_CREATED
+  GOOGLE_USER_SUSPENDED
+  GOOGLE_GROUP_ADDED
+  SLACK_USER_INVITED
+  SLACK_USER_DEACTIVATED
+  SLACK_CHANNEL_ADDED
+  
+  // Settings
+  APP_CONNECTION_UPDATED
+  PROVISIONING_RULE_CREATED
+  PROVISIONING_RULE_UPDATED
+  
+  // Auth
+  USER_LOGIN
+  USER_LOGOUT
+}
+
+enum AuditResourceType {
+  EMPLOYEE
+  OFFER
+  OFFER_TEMPLATE
+  ONBOARDING_WORKFLOW
+  ONBOARDING_TASK
+  OFFBOARDING_WORKFLOW
+  OFFBOARDING_TASK
+  APP
+  APP_CONNECTION
+  APP_ACCOUNT
+  APP_PROVISIONING_RULE
+  USER
+}
+
+model AuditLog {
+  id            String            @id @default(cuid())
+  actorId       String?
+  actor         User?             @relation("AuditActor", fields: [actorId], references: [id])
+  actorEmail    String?           // Stored separately in case user is deleted
+  action        AuditAction
+  resourceType  AuditResourceType
+  resourceId    String
+  
+  // Additional context
+  metadata      Json?
+  ipAddress     String?
+  userAgent     String?
+  
+  createdAt     DateTime          @default(now())
+  
+  @@index([resourceType, resourceId])
+  @@index([actorId])
+  @@index([action])
+  @@index([createdAt])
+}
